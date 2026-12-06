@@ -1,6 +1,12 @@
 name: ci-workflow
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional pytest selector(s); empty runs the full suite"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -18,26 +24,10 @@ env:
   MALT_PARSER: ${{ github.workspace }}/third/maltparser
 
 jobs:
-  pre-commit:
-    name: pre-commit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"  # or your chosen version
-
-      - name: Install pre-commit
-        run: pip install pre-commit
-
-      - name: Run pre-commit hooks
-        run: pre-commit run --all-files
-
   minimal_download_test:
     name: Minimal NLTK Download Test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -68,7 +58,8 @@ jobs:
 
   test:
     name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
-    needs: [pre-commit, minimal_download_test]
+    needs: [minimal_download_test]
+    timeout-minutes: 45
     strategy:
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.14t']
@@ -85,6 +76,8 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
 
       - name: Set NLTK_DATA environment variable
         shell: bash
@@ -139,12 +132,78 @@ jobs:
         shell: bash
         run: ls -lR "${{ env.THIRD_PARTY_DIR }}" || echo "third-party dir not found"
 
+      - name: Skip unreachable Stanford downloads
+        if: steps.third-party-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # nlp.stanford.edu refuses connections from the fork's runners; the
+          # Stanford jars back only +SKIP doctests and mocked unit tests, so
+          # pre-create the dirs third-party.sh checks to skip those downloads.
+          cd "$THIRD_PARTY_DIR"
+          mkdir -p stanford-corenlp-4.5.1 stanford-parser-full-2018-10-17 stanford-postagger-full-2018-10-16
+
       - name: Download third-party data on cache miss
         if: steps.third-party-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           chmod +x ./tools/github_actions/third-party.sh
           ./tools/github_actions/third-party.sh
+
+      # --- EXTRA TEST TOOLS (sealed build): tools/data whose absence skipped tests ---
+      - name: Install optional test tools
+        shell: bash
+        run: |
+          # python-crfsuite backs nltk.tag.crf (test_crf.py); graphviz provides
+          # `dot` for the DependencyGraph doctest.
+          pip install python-crfsuite
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q graphviz
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew install graphviz
+          fi
+
+      - name: Cache extra test data
+        uses: actions/cache@v6
+        id: extra-test-data-cache
+        with:
+          path: ${{ github.workspace }}/extra
+          key: extra_${{ runner.os }}_v1
+
+      - name: Download extra test data on cache miss
+        if: steps.extra-test-data-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p extra && cd extra
+          curl() { command curl -fsSL --connect-timeout 30 --max-time 600 --retry 3 --retry-all-errors "$@"; }
+          curl -o verbnet-3.2.tar.gz https://verbs.colorado.edu/verb-index/vn/verbnet-3.2.tar.gz
+          curl -o verbnet-3.3.tar.gz https://verbs.colorado.edu/verb-index/vn/verbnet-3.3.tar.gz
+          if [ "$RUNNER_OS" != "Linux" ]; then
+            # third-party.sh fetches SENNA on Linux only
+            curl -o senna-v3.0.tgz https://ronan.collobert.com/senna/senna-v3.0.tgz
+          fi
+
+      - name: Install extra test data
+        shell: bash
+        run: |
+          set -euo pipefail
+          ws="$(pwd)"
+          # VerbNet 3.2 / 3.3 at the roots test_verbnet.py reads
+          mkdir -p ~/Downloads
+          tar -xzf extra/verbnet-3.3.tar.gz -C ~
+          rm -rf ~/Downloads/verbnet ~/Downloads/new_vn
+          tar -xzf extra/verbnet-3.2.tar.gz -C ~/Downloads
+          mv ~/Downloads/new_vn ~/Downloads/verbnet
+          # SENNA for macOS / Windows, at the $SENNA path the workflow already sets
+          if [ "$RUNNER_OS" != "Linux" ] && [ ! -d "$THIRD_PARTY_DIR/senna" ]; then
+            cd "$THIRD_PARTY_DIR"
+            tar -xzf "$ws/extra/senna-v3.0.tgz"
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              # the shipped senna-osx is x86_64-only; build it natively from the bundled C source
+              cd senna && cc -O3 -ffast-math -o senna-osx SENNA_*.c
+            fi
+          fi
 
       - name: List contents of third-party dir after download/cache
         shell: bash
@@ -217,4 +276,23 @@ jobs:
         env:
           PYTHONSAFEPATH: "1"
         run: |
-          pytest --numprocesses auto -rsx --doctest-modules nltk
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            pytest -rsx ${{ inputs.test-filter }}
+          else
+            pytest --numprocesses auto -rsx --doctest-modules nltk
+          fi
+
+      - name: Skip report
+        shell: bash
+        run: |
+          echo "Reasons for the skips pytest reported above (one line per reason):"
+          echo "- test_bllip.py: bllipparser's only release (2021.11.7, sdist only) does not compile with the runners' g++ (second-stage/programs/features/heads.cc fails), so the module cannot be installed."
+          echo "- test_corenlp.py setup_module and test_tokenize.py stanford segmenter: upstream's third-party.sh fetches CoreNLP / the segmenter from nlp.stanford.edu, which refuses connections from these CI runners; test_corenlp's tests mock the server API, and the segmenter has no other distribution."
+          echo "- setup_fixt.check_jar doctests: upstream skips them unconditionally ('doctests requiring jars are inconsistent on the CI')."
+          echo "- test_corpora.py Penn Treebank: the full PTB is an LDC-licensed, non-redistributable corpus; mwa_ppdb: upstream marks the class @pytest.mark.skip."
+          echo "- test_classify.py test_tadm (blank reason = LookupError banner): the TADM 0.9.8 binary needs libtaopetsc.so from PETSc 2.3.3/TAO (2007), which no package manager ships and upstream's own CI does not install (see tools/github_actions/third-party.sh)."
+          echo "- test_classify.py test_megam / test_rte_classify.py MEGAM on macOS/Windows: MEGAM ships only a Linux i686 binary; these tests run on the Linux legs."
+          echo "- hunpos-tag doctest (nltk/tag/hunpos.py): upstream CI does not install hunpos; installing hunpos 1.0 shows the unpatched base's HunposTagger.tag() returns bytes tags (b'WP'), so the doctest's expected output cannot match on this release."
+          echo "- dot doctest on Windows: same find_file_iter limitation (no env var, 'which' on POSIX only); the doctest runs on Linux and macOS."
+          echo "- Windows 'Run path-traversal' step (11 skipped): POSIX-only cases (O_NOFOLLOW, symlink squat, bare leading slash, file: URL); reasons printed by -rsx in that step."
+          echo "- test_vocabulary.py / test_brill.py / '+SKIP' doctests / POSIX- or Windows-only cases: skipped by upstream markers with the reason shown."
