@@ -335,8 +335,18 @@ class TestPathsecSymlinkHardening:
 # ==========================================================================
 
 
-@pytest.mark.skipif(os.name != "posix", reason="symlink squat is a POSIX concern")
 class TestPerceptronSaveSquat:
+    """The trained-model save destination is a caller-supplied directory: every
+    hostile ``loc`` must be refused and every benign in-root ``loc`` must succeed.
+
+    Each case is staged inside a *registered* pathsec data root (the
+    ``restricted_sandbox`` / ``pathsec_sandbox`` conftest fixtures) rather than a
+    bare ``tempfile.mkdtemp()``. The system temp dir is an allowed root on macOS
+    (per-user ``/var/folders`` mode 0700) but not on Linux/CI (world-writable
+    ``/tmp``), so an unregistered temp path is itself outside the sandbox and is
+    refused by the containment check (GHSA-8mgp-746c-j5xp).
+    """
+
     def _tagger(self):
         from nltk.tag.perceptron import PerceptronTagger
 
@@ -346,39 +356,85 @@ class TestPerceptronSaveSquat:
         t.classes = {"NN", "DT"}
         return t
 
-    def test_benign_save_is_private_and_roundtrips(self):
-        base = tempfile.mkdtemp()
-        loc = os.path.join(base, "model_dir")
-        t = self._tagger()
-        t.save_to_json(lang="eng", loc=loc)
+    def test_benign_save_is_private_and_roundtrips(self, restricted_sandbox):
+        from nltk.data import FileSystemPathPointer
+        from nltk.tag.perceptron import PerceptronTagger
+
+        loc = os.path.join(restricted_sandbox, "model_dir")
+        self._tagger().save_to_json(lang="eng", loc=loc)
         files = os.listdir(loc)
         assert files, "no model files written"
-        for f in files:
-            # written model must not be group-/world-readable (CWE-377/378)
-            assert (os.stat(os.path.join(loc, f)).st_mode & 0o077) == 0
+        if os.name == "posix":
+            # written model must not be group-/world-readable (CWE-377/378).
+            # POSIX-only: Windows os.stat reports a fixed 0o666 for every regular
+            # file (no POSIX permission bits), so this mask is meaningless there.
+            for f in files:
+                assert (os.stat(os.path.join(loc, f)).st_mode & 0o077) == 0
+        # A real load round trip reads the weights/tagdict back unchanged.
+        back = PerceptronTagger(load=False)
+        back.load_from_json(lang="eng", loc=FileSystemPathPointer(loc))
+        assert back.model.weights == {"feat": {"NN": 1.0}}
+        assert back.tagdict == {"the": "DT"}
 
-    def test_symlinked_save_location_is_refused(self):
-        # The default save dir is a guessable name in a shared temp dir; a local
-        # attacker who pre-plants a symlink there must not capture/redirect the
-        # model write.
-        base = tempfile.mkdtemp()
-        victim = os.path.join(base, "attacker_dir")
+    @pytest.mark.skipif(os.name != "posix", reason="symlink squat is a POSIX concern")
+    def test_symlinked_save_location_is_refused(self, restricted_sandbox):
+        # A local attacker who pre-plants a symlink at the save dir must not
+        # capture/redirect the model write. Both the squat and its target live
+        # inside the data root, so it is the atomic O_NOFOLLOW open that refuses,
+        # not the containment check incidentally rejecting a temp path.
+        victim = os.path.join(restricted_sandbox, "attacker_dir")
         os.makedirs(victim)
-        squat = os.path.join(base, "squat")
+        squat = os.path.join(restricted_sandbox, "squat")
         os.symlink(victim, squat)
         with pytest.raises(PermissionError):
             self._tagger().save_to_json(lang="eng", loc=squat)
         assert not os.listdir(victim), "write leaked through the symlink"
 
-    def test_world_writable_save_location_is_refused(self):
+    @pytest.mark.skipif(
+        os.name != "posix", reason="world-writable mode is a POSIX concern"
+    )
+    def test_world_writable_save_location_is_refused(self, restricted_sandbox):
         # A pre-existing real dir at the guessable name that is world-writable
         # (an attacker could drop files in it / read the model back) is refused.
-        base = tempfile.mkdtemp()
-        loc = os.path.join(base, "shared")
+        loc = os.path.join(restricted_sandbox, "shared")
         os.makedirs(loc)
         os.chmod(loc, 0o777)
         with pytest.raises(PermissionError):
             self._tagger().save_to_json(lang="eng", loc=loc)
+
+    # ---- expanded hostile-loc surface: each must be REFUSED (CWE-22/59/377) ----
+
+    def test_traversal_loc_is_refused(self, restricted_sandbox):
+        # A '..' component may not climb out of the data root.
+        loc = os.path.join(restricted_sandbox, "..", "..", "etc", "nltk_squat")
+        with pytest.raises((PermissionError, ValueError)):
+            self._tagger().save_to_json(lang="eng", loc=loc)
+
+    def test_nul_in_loc_is_refused(self, restricted_sandbox):
+        # A NUL truncates the path in a native layer, naming a different dir there.
+        loc = os.path.join(restricted_sandbox, "model\x00dir")
+        with pytest.raises((PermissionError, ValueError)):
+            self._tagger().save_to_json(lang="eng", loc=loc)
+
+    def test_absolute_outside_loc_is_refused(self, sandbox):
+        # `sandbox` yields a real directory OUTSIDE every allowed root.
+        loc = os.path.join(str(sandbox), "model_dir")
+        with pytest.raises(PermissionError):
+            self._tagger().save_to_json(lang="eng", loc=loc)
+        assert not os.path.exists(loc), "refused save still created the directory"
+
+    @pytest.mark.skipif(
+        os.name != "posix", reason="a symlinked parent is a POSIX concern"
+    )
+    def test_parent_symlink_escaping_root_is_refused(self, pathsec_sandbox):
+        # The leaf name is benign but its PARENT is a symlink pointing OUTSIDE the
+        # data root; containment must resolve through it and refuse.
+        root, outside = pathsec_sandbox
+        parent = os.path.join(str(root), "parent")
+        os.symlink(str(outside), parent)
+        with pytest.raises(PermissionError):
+            self._tagger().save_to_json(lang="eng", loc=os.path.join(parent, "child"))
+        assert not os.listdir(str(outside)), "write escaped via the parent symlink"
 
 
 # ==========================================================================

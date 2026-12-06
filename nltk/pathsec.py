@@ -9,9 +9,11 @@
 
 """Centralized I/O security sentinel for NLTK."""
 import builtins
+import errno
 import http.client
 import ipaddress
 import os
+import re
 import socket
 import stat
 import sys
@@ -22,6 +24,15 @@ import zipfile
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+# A path check is a *filesystem* check. A URL is not a filesystem path, and to
+# the kernel "http://.." is the directory "http:" then ".." -- a traversal. The
+# old ``if "://" in raw: return`` waved every such string straight through
+# validation (GHSA-8mgp-746c-j5xp). Match is anchored (a real scheme is a
+# prefix, never a substring), tolerates leading whitespace, and is
+# case-insensitive so ``HTTP://`` cannot slip past.
+_URL_SCHEME_RE = re.compile(r"^\s*(?:https?|ftp)://", re.IGNORECASE)
+_FILE_SCHEME_RE = re.compile(r"^\s*file:", re.IGNORECASE)
 
 # Security Enforcement Toggle
 # ENFORCE = False
@@ -144,12 +155,35 @@ def validate_path(path_input, context="NLTK", required_root=None):
     try:
         raw = path_input.path if hasattr(path_input, "path") else str(path_input)
 
-        if "://" in raw:
+        # A URL is not a filesystem path. Reject http(s)/ftp outright: no in-tree
+        # caller validates a network URL here (they use pathsec.urlopen), and
+        # "http://../../etc/passwd" is a kernel-level traversal, not a host.
+        # Delegating to validate_network_url() was tried and still fails open --
+        # urlparse gives host ".." which resolves to [] and passes -- so reject
+        # at this layer (GHSA-8mgp-746c-j5xp).
+        if _URL_SCHEME_RE.match(raw):
+            msg = (
+                f"Security Violation [{context}]: a URL was passed to a "
+                f"filesystem path check: {raw!r}. Use nltk.pathsec.urlopen() "
+                "for network I/O."
+            )
+            if ENFORCE:
+                raise PermissionError(msg)
+            warnings.warn(msg, RuntimeWarning, stacklevel=3)
+            return
+        if _FILE_SCHEME_RE.match(raw):
             parsed = urlparse(raw)
-            if parsed.scheme in ("http", "https", "ftp"):
+            # urllib opens Request.selector, which keeps ?/#/; -- urlparse().path
+            # drops them, so validating .path would check a different file than
+            # gets opened. Refuse the ambiguous forms outright.
+            if parsed.query or parsed.fragment or ";" in parsed.path:
+                raise PermissionError(
+                    f"Security Violation [{context}]: ambiguous file URL "
+                    f"(query/fragment/params) not allowed: {raw!r}"
+                )
+            raw = unquote(parsed.path)
+            if not raw:
                 return
-            if parsed.scheme == "file":
-                raw = unquote(parsed.path)
 
         # Resolve path to catch symlink escapes
         try:
@@ -215,6 +249,285 @@ def validate_path(path_input, context="NLTK", required_root=None):
     except Exception:
         if ENFORCE:
             raise
+
+
+# Errnos the O_NOFOLLOW / O_NONBLOCK hardening flags produce for a symlink leaf
+# or a special file. Only these are a security refusal; anything else
+# (ENAMETOOLONG, EACCES, ...) is a plain OS error.
+_REFUSING_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "ELOOP", None),
+        getattr(errno, "EMLINK", None),
+        getattr(errno, "ENXIO", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+    )
+    if e is not None
+)
+
+
+def _as_path_text(value, context, error=ValueError):
+    """Resolve a caller value to a ``str`` path EXACTLY ONCE.
+
+    ``__fspath__`` is allowed to return a different answer on every call, so a
+    guard that calls it separately from the code that uses the path validates one
+    file while the tool opens another. Every caller must validate and then use
+    the single string returned here, never the original object.
+
+    Also turns a non-path (int, None, list) and a ``bytes`` path into a clean
+    security rejection instead of a TypeError that would escape a caller's
+    ``except (ValueError, PermissionError)``.
+    """
+    try:
+        text = os.fspath(value)
+    except TypeError as exc:
+        raise error(
+            f"Security Violation [{context}]: {value!r} is not a filesystem path."
+        ) from exc
+    if isinstance(text, bytes):
+        # A bytes path is a legal spelling on POSIX, so decode it rather than
+        # refusing. os.fsdecode would call the value's own decode(), which a bytes
+        # subclass can override; the unbound bytes.decode reads the real bytes.
+        try:
+            text = bytes.decode(
+                text, sys.getfilesystemencoding(), sys.getfilesystemencodeerrors()
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise error(
+                f"Security Violation [{context}]: {text!r} is not decodable as a "
+                "filesystem path."
+            ) from exc
+    # os.fspath() hands back a str SUBCLASS unchanged, so every check below would
+    # run on attacker-controlled methods. str.__str__ ignores a __str__ override
+    # and yields an exact str holding the real characters.
+    if type(text) is not str:
+        text = str.__str__(text)
+    return text
+
+
+def _reject_bad_name_syntax(text, context, error=ValueError):
+    """Syntactic checks shared by every caller-supplied model or tool path.
+
+    None of these can be a legitimate model, corpus or output file, so they are
+    refused before the value is treated as a path at all. ``..`` is checked after
+    folding ``\\`` to ``/``: a backslash is an ordinary filename character on
+    POSIX but a separator on Windows, so ``..\\..\\etc`` has to be rejected on both.
+    """
+
+    def _refuse(why):
+        raise error(f"Security Violation [{context}]: {text!r} {why}.")
+
+    if not text or not text.strip():
+        _refuse("is empty")
+    # A NUL truncates the path in a tool's native layer, so "good.model\0evil"
+    # can name a different file there than it does here.
+    if "\x00" in text:
+        _refuse("contains a NUL byte")
+    # URL-to-path conversion strips tab, LF and CR, so ".\n./x" passes a '..'
+    # check here and can become "../x" downstream.
+    if any(character in text for character in "\t\n\r\x0b\x0c"):
+        _refuse("contains a control character")
+    # A leading '-' would be parsed as another option by the tool we hand it to.
+    if text.startswith("-"):
+        _refuse("looks like a command-line option (argument injection)")
+    # A filesystem path is never a URL: validate_path rewrites a file: URL to its
+    # path component, but the caller (and the tool) would still open the
+    # original string verbatim as a relative path.
+    if "://" in text or text.lstrip().lower().startswith(("file:", "jar:")):
+        _refuse("is a URL; only local filesystem paths are permitted")
+    # Nothing downstream expands '~', but a sink that did would reach $HOME.
+    if text.startswith("~"):
+        _refuse("starts with '~'; pass an already-expanded path")
+    # A Windows UNC path reaches a remote share.
+    if text.startswith("\\\\") or text.startswith("//"):
+        _refuse("is a UNC path; only local resources are permitted")
+    if ".." in text.replace("\\", "/").split("/"):
+        _refuse("contains a '..' component; it may not traverse out of the sandbox")
+
+
+def _reject_aliased_or_special(text, context, check_links=False):
+    """Physical checks on a path that already passed :func:`validate_path`.
+
+    A FIFO, socket or device planted in a data root would block the reader
+    forever, so only regular files and directories are accepted here.
+    ``check_links`` additionally refuses a hardlinked file a tool would write:
+    ``realpath()`` cannot see a hardlink, so an in-root alias of an outside file
+    passes every name-based check and the write would overwrite the original.
+    A path that does not exist yet (an output file) has nothing to check.
+    """
+    try:
+        info = os.stat(text)
+    except OSError:
+        return
+    if check_links and stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+        raise PermissionError(
+            f"Security Violation [{context}]: {text!r} has {info.st_nlink} hard "
+            "links, so writing it may overwrite a file outside the trusted NLTK "
+            "data roots."
+        )
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        raise PermissionError(
+            f"Security Violation [{context}]: {text!r} is not a regular file or "
+            "directory; reading it could block indefinitely."
+        )
+
+
+def _reject_unsafe_open(raw, context, must_exist):
+    """Open-time hardening for a path already bounded by :func:`validate_path`.
+
+    Closes the window between the name check and the tool's own open: the leaf
+    may be a symlink, or an intermediate directory may be swapped for one in
+    between, which no name-based check can see. An existing path is opened with
+    ``O_NOFOLLOW|O_NONBLOCK`` and must be a *regular*, single-linked file; the
+    descriptor's own kernel path is then re-validated (CWE-59). A FIFO, socket,
+    device or directory is refused, since its open would block forever or
+    stream unbounded data (CWE-400).
+    """
+    if not ENFORCE:
+        return
+    if os.name != "posix":
+        # No O_NOFOLLOW/fstat here, so the symlink-swap race stays open on
+        # Windows, but a stat still refuses a directory, device or hardlink.
+        try:
+            st = os.stat(raw)
+        except FileNotFoundError:
+            if must_exist:
+                raise
+            return
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(
+                f"Security Violation [{context}]: path {raw!r} is not a regular file"
+            )
+        if st.st_nlink > 1:
+            raise PermissionError(
+                f"Security Violation [{context}]: refusing multiply-linked file "
+                f"{raw!r} (st_nlink={st.st_nlink}); a hardlink names an inode that "
+                "may live outside the sandbox (CWE-59)"
+            )
+        return
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(raw, flags)
+    except (FileNotFoundError, NotADirectoryError):
+        if must_exist:
+            raise
+        return
+    except OSError as e:
+        if e.errno in _REFUSING_ERRNOS:
+            raise PermissionError(
+                f"Security Violation [{context}]: refusing path {raw!r}: "
+                f"{e.strerror} (symlink or non-regular file, CWE-59)"
+            ) from e
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(
+                f"Security Violation [{context}]: path {raw!r} is not a "
+                "regular file (a FIFO/socket/device/directory can block the "
+                "loader forever or stream unbounded data, CWE-400)"
+            )
+        if st.st_nlink > 1:
+            raise PermissionError(
+                f"Security Violation [{context}]: refusing multiply-linked file "
+                f"{raw!r} (st_nlink={st.st_nlink}); a hardlink names an inode that "
+                "may live outside the sandbox (CWE-59)"
+            )
+        actual = _fd_realpath(fd)
+        validate_path(
+            actual if actual is not None else os.path.realpath(raw), context=context
+        )
+    finally:
+        os.close(fd)
+
+
+def validate_tool_path(
+    path_input, context="NLTK tool", *, for_write=False, must_exist=True
+):
+    """Bound a model/data file path that is read or written outside ``pathsec.open``.
+
+    Use it for a caller-supplied path handed to a native extension or an
+    external process (which does its own open), or before a ``pathsec.open``
+    of a model file, where an unbounded value is an arbitrary file read and,
+    for a write destination, an arbitrary file write (GHSA-8mgp-746c-j5xp).
+
+    :func:`validate_path` alone only answers "does this NAME resolve inside a
+    root". This additionally:
+
+    * runs the shared name checks (empty, NUL, control characters,
+      option-shaped, URL, ``~``, UNC, ``..``);
+    * refuses a hardlinked write target, whose inode may live outside the root;
+    * opens an existing path with ``O_NOFOLLOW|O_NONBLOCK`` and requires a
+      *regular* file with ``st_nlink == 1``, then re-validates the descriptor's
+      own kernel path, so a symlink or an intermediate directory swapped in after
+      the name check is refused (CWE-59);
+    * refuses a FIFO, socket, device or directory, whose open would block forever
+      or stream unbounded data (CWE-400).
+
+    The resolved string is RETURNED and callers should build from it:
+    ``__fspath__`` may answer differently on every call.
+
+    :param path_input: the path about to be opened
+    :param context: diagnostic context for the raised error
+    :param for_write: True when the path will be written, which additionally
+        refuses a hardlinked file that could alias a target outside the roots
+    :param must_exist: when False a non-existent path is accepted after the
+        containment check, for a destination that will be created
+    :raises PermissionError: if the path is not usable safely
+    """
+    if isinstance(path_input, int):
+        return path_input
+    text = _as_path_text(path_input, context, error=PermissionError)
+    _reject_bad_name_syntax(text, context, error=PermissionError)
+    validate_path(text, context=context)
+    _reject_aliased_or_special(text, context, check_links=for_write)
+    _reject_unsafe_open(text, context, must_exist)
+    return text
+
+
+def validate_tool_dir(path_input, context="NLTK tool"):
+    """Validate a *directory* NLTK or a tool will write model files into.
+
+    The file-shaped physical checks in :func:`validate_tool_path` do not apply
+    (the leaf is a directory and may not exist yet), but the string-shaped ones
+    do: the caller value resolves to a plain ``str`` exactly once and the same
+    name refusals (blank, NUL, option-shaped, URL, ``..``) run before the
+    containment check against the allowed NLTK data roots
+    (GHSA-8mgp-746c-j5xp). Returns the checked string, which the caller must
+    build from.
+    """
+    text = _as_path_text(path_input, context, error=PermissionError)
+    _reject_bad_name_syntax(text, context, error=PermissionError)
+    validate_path(text, context=context)
+    return text
+
+
+def validate_name_fragment(fragment, what="name fragment"):
+    """Refuse *fragment* unless it is a plain piece of a filename: a prefix or
+    suffix is concatenated onto a directory, so a separator, NUL or ``..`` in it
+    would place the result outside that directory (CWE-22)."""
+    if (
+        not isinstance(fragment, str)
+        or not fragment
+        or "\x00" in fragment
+        or "/" in fragment
+        or "\\" in fragment
+        or os.sep in fragment
+        or (os.altsep and os.altsep in fragment)
+        or fragment in (".", "..")
+    ):
+        raise ValueError(
+            f"Invalid {what} {fragment!r}: a filename fragment, not a path "
+            "(no separators, NUL or '..')"
+        )
+    return fragment
 
 
 def _zip_member_is_unsafe(name_str):
@@ -837,6 +1150,8 @@ class ZipFile(zipfile.ZipFile):
 
 __all__ = [
     "validate_path",
+    "validate_tool_path",
+    "validate_tool_dir",
     "validate_network_url",
     "validate_zip_archive",
     "open",
